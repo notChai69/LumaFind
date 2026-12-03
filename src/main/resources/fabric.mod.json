@@ -3,7 +3,7 @@
   "id": "lumafind",
   "version": "${version}",
   "name": "LumaFind",
-  "description": "Press a key, type an item, see every chest that holds it — through walls, at any distance.",
+  "description": "Finds items in containers you have already opened. LumaFind remembers what was inside and highlights every chest that holds the item, through walls and at any distance.",
   "authors": [
     "IvanChai"
   ],
