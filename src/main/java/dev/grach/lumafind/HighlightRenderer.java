@@ -51,6 +51,7 @@ final class HighlightRenderer {
         var settings = LumaFind.SETTINGS;
         FabricRenderState state = (FabricRenderState) context.levelState();
         state.setData(OVERLAY, null);
+        ScreenOverlay.frame = null;
         String target = settings.target;
         if (mc.level == null || mc.player == null || target == null) {
             entered.clear();
@@ -105,6 +106,9 @@ final class HighlightRenderer {
         var brush = brush(settings);
         String name = Names.of(target);
         List<Tracer> tracers = new ArrayList<>();
+        var hudSegments = new ArrayList<ScreenOverlay.Segment>();
+        var hudTracers = new ArrayList<Vec3>();
+        var hudLabels = new ArrayList<ScreenOverlay.Label>();
         int labels = 0;
         for (var mark : found) {
             double distance = Math.sqrt(mark.distance);
@@ -128,22 +132,30 @@ final class HighlightRenderer {
                 var geometry = mark.shape != null && scale == 1 && grow == 0 ? OutlineGeometry.of(mark.shape)
                         : OutlineGeometry.of(OutlineGeometry.box(box));
                 add(overlay, geometry.gizmo(brush, lens.scale(-.004), 0, eye, size, appearance));
+                int hudColor = Math.round(settings.opacity * 2.55f * appearance) << 24 | settings.color;
+                for (var edge : geometry.edges()) hudSegments.add(new ScreenOverlay.Segment(edge.start(), edge.end(), hudColor,
+                        OutlineGeometry.beamWidth(settings.weight, size, appearance)));
             }
             Vec3 center = box.getCenter();
             if (settings.tracers && tracers.size() < MAX_TRACERS) {
                 int alpha = Math.round(settings.opacity * 2.55f * appearance);
                 tracers.add(new Tracer(center, alpha << 24 | settings.color));
+                hudTracers.add(center);
             }
             if (inView && settings.labels && labels < MAX_LABELS) {
                 labels++;
                 String text = name + " ×" + mark.count + " · " + Math.round(distance) + "m";
                 float textScale = (float) Math.max(.4, Math.min(distance, PROXY) * .045);
+                hudLabels.add(new ScreenOverlay.Label(new Vec3(center.x, box.maxY + .3 * Math.max(scale, .3), center.z), text,
+                        settings.color | Math.round(255 * appearance) << 24));
                 add(overlay, new TextGizmo(new Vec3(center.x, box.maxY + .3 * Math.max(scale, .3), center.z), text,
                         TextGizmo.Style.forColorAndCentered(settings.color | Math.round(255 * appearance) << 24).withScale(textScale)));
             }
         }
         entered.keySet().retainAll(rendered);
         state.setData(OVERLAY, new Overlay(overlay.getGizmos(), tracers));
+        ScreenOverlay.frame = new ScreenOverlay.Frame(hudSegments, hudTracers,
+                Math.round(settings.opacity * 2.55f) << 24 | settings.color, hudLabels, settings.weight);
     }
 
     private static void add(SimpleGizmoCollector collector, Gizmo gizmo) {
@@ -152,7 +164,7 @@ final class HighlightRenderer {
 
     static void submit(LevelRenderContext context) {
         var overlay = ((FabricRenderState) context.levelState()).getData(OVERLAY);
-        if (overlay == null) return;
+        if (overlay == null || ScreenOverlay.shaders()) return;
         var levelRenderer = context.levelRenderer();
         levelRenderer.addMainThreadGizmos(overlay.outlines());
         if (overlay.tracers().isEmpty()) return;
