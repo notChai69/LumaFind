@@ -36,12 +36,17 @@ final class HighlightRenderer {
     /** Beyond this distance boxes are drawn as a scaled proxy closer to the camera, so the far plane never clips them. */
     private static final double PROXY = 96;
 
-    private record Mark(AABB box, VoxelShape shape, Object id, double distance, int count) {}
+    private record Mark(AABB box, VoxelShape shape, Object id, double distance, int count, boolean trader) {}
     private record Tracer(Vec3 target, int color) {}
     private record Overlay(List<SimpleGizmoCollector.GizmoInstance> outlines, List<Tracer> tracers) {}
 
     private static final RenderStateDataKey<Overlay> OVERLAY = RenderStateDataKey.create(() -> "LumaFind highlights");
     private static final Map<Object, Long> entered = new HashMap<>();
+    /** What each visible mark looked like last frame, so it can shrink away smoothly once it is gone. */
+    private record Drawn(OutlineGeometry geometry, double size) {}
+    private record Leaving(Drawn drawn, long start) {}
+    private static final Map<Object, Drawn> drawn = new HashMap<>();
+    private static final Map<Object, Leaving> leaving = new HashMap<>();
 
     static int lastFound, lastInView;
     private HighlightRenderer() {}
@@ -53,8 +58,14 @@ final class HighlightRenderer {
         state.setData(OVERLAY, null);
         ScreenOverlay.frame = null;
         String target = settings.target;
-        if (mc.level == null || mc.player == null || target == null) {
+        if (mc.level == null || mc.player == null) {
             entered.clear();
+            drawn.clear();
+            leaving.clear();
+            return;
+        }
+        if (target == null) {
+            fadeOnly(state, context, settings);
             return;
         }
         var camera = context.camera();
@@ -69,6 +80,13 @@ final class HighlightRenderer {
             BlockPos p = BlockPos.of(chest.position());
             double d = p.distToCenterSqr(eye.x, eye.y, eye.z);
             if (d > limit) continue;
+            if (InventoryIndex.trader(chest)) {
+                // A loaded villager is drawn from the live entity below; otherwise at its last known spot.
+                if (mc.level.hasChunkAt(p)) continue;
+                found.add(new Mark(new AABB(p.getX() + .2, p.getY(), p.getZ() + .2, p.getX() + .8, p.getY() + 1.95, p.getZ() + .8),
+                        null, chest.entity(), d, InventoryIndex.amount(chest, target), true));
+                continue;
+            }
             VoxelShape shape = null;
             if (mc.level.hasChunkAt(p)) {
                 if (!InventoryIndex.sameBlock(mc, chest, p)) continue; // broken or replaced, the index will catch up
@@ -80,18 +98,19 @@ final class HighlightRenderer {
                 }
             }
             AABB box = shape == null ? new AABB(p) : shape.bounds();
-            found.add(new Mark(box, shape, p, d, chest.counts().getOrDefault(target, 0)));
+            found.add(new Mark(box, shape, p, d, InventoryIndex.amount(chest, target), false));
         }
         for (Entity entity : mc.level.entitiesForRendering()) {
             var chest = LumaFind.STORAGE.moving(dim, entity);
-            if (chest == null || !chest.counts().containsKey(target)) continue;
+            if (chest == null || !InventoryIndex.has(chest, target)) continue;
             double d = entity.distanceToSqr(eye);
             if (d > limit) continue;
             float partial = context.deltaTracker().getGameTimeDeltaPartialTick(true);
-            found.add(new Mark(entity.getInterpolatedBoundingBox(partial), null, entity, d, chest.counts().get(target)));
+            found.add(new Mark(entity.getInterpolatedBoundingBox(partial), null, entity.getStringUUID(), d, InventoryIndex.amount(chest, target),
+                    InventoryIndex.trader(chest)));
         }
         if (found.isEmpty()) {
-            entered.clear();
+            fadeOnly(state, context, settings);
             return;
         }
         found.sort(Comparator.comparingDouble(Mark::distance));
@@ -125,14 +144,20 @@ final class HighlightRenderer {
             boolean inView = frustum.isVisible(box.inflate(.5));
             if (inView) lastInView++;
             rendered.add(mark.id);
+            leaving.remove(mark.id);
             float appearance = OutlineGeometry.appearance(entered.computeIfAbsent(mark.id, k -> now), now);
             // Keep the outline a readable on-screen thickness however far the storage is.
             double size = Math.max(1, distance / 14) * scale;
+            // Never let the beams get thicker than a small part of the box, or far boxes turn into a blob of lines.
+            double sx = box.getXsize(), sy = box.getYsize(), sz = box.getZsize();
+            double side = Math.max(Math.min(sx, sy), Math.min(Math.max(sx, sy), sz)); // middle side, flat shapes stay visible
+            size = Math.min(size, side * .14 / (.018 + .019 * settings.weight));
             if (inView) {
                 var geometry = mark.shape != null && scale == 1 && grow == 0 ? OutlineGeometry.of(mark.shape)
                         : OutlineGeometry.of(OutlineGeometry.box(box));
                 add(overlay, geometry.gizmo(brush, lens.scale(-.004), 0, eye, size, appearance));
-                int hudColor = Math.round(settings.opacity * 2.55f * appearance) << 24 | settings.color;
+                drawn.put(mark.id, new Drawn(geometry, size));
+                int hudColor = 0xff000000 | settings.color;
                 for (var edge : geometry.edges()) hudSegments.add(new ScreenOverlay.Segment(edge.start(), edge.end(), hudColor,
                         OutlineGeometry.beamWidth(settings.weight, size, appearance)));
             }
@@ -144,7 +169,8 @@ final class HighlightRenderer {
             }
             if (inView && settings.labels && labels < MAX_LABELS) {
                 labels++;
-                String text = name + " ×" + mark.count + " · " + Math.round(distance) + "m";
+                String text = mark.trader ? name + " · " + LumaFind.text("житель", "villager") + " · " + Math.round(distance) + "m"
+                        : name + " ×" + mark.count + " · " + Math.round(distance) + "m";
                 float textScale = (float) Math.max(.4, Math.min(distance, PROXY) * .045);
                 hudLabels.add(new ScreenOverlay.Label(new Vec3(center.x, box.maxY + .3 * Math.max(scale, .3), center.z), text,
                         settings.color | Math.round(255 * appearance) << 24));
@@ -152,10 +178,51 @@ final class HighlightRenderer {
                         TextGizmo.Style.forColorAndCentered(settings.color | Math.round(255 * appearance) << 24).withScale(textScale)));
             }
         }
-        entered.keySet().retainAll(rendered);
+        retire(rendered, now);
+        drawLeaving(overlay, hudSegments, brush, lens, eye, settings, now);
         state.setData(OVERLAY, new Overlay(overlay.getGizmos(), tracers));
         ScreenOverlay.frame = new ScreenOverlay.Frame(hudSegments, hudTracers,
                 Math.round(settings.opacity * 2.55f) << 24 | settings.color, hudLabels, settings.weight);
+    }
+
+    private static void retire(java.util.Set<?> keep, long now) {
+        for (var id : entered.keySet()) {
+            if (keep.contains(id)) continue;
+            var last = drawn.get(id);
+            if (last != null) leaving.put(id, new Leaving(last, now));
+        }
+        entered.keySet().retainAll(keep);
+        drawn.keySet().retainAll(keep);
+    }
+
+    /** Marks that just disappeared play the appear animation backwards. */
+    private static void drawLeaving(SimpleGizmoCollector overlay, List<ScreenOverlay.Segment> hud, GizmoStyle brush,
+                                    Vec3 lens, Vec3 eye, FinderSettings settings, long now) {
+        var it = leaving.values().iterator();
+        int color = 0xff000000 | settings.color;
+        while (it.hasNext()) {
+            var l = it.next();
+            float a = 1 - OutlineGeometry.appearance(l.start(), now);
+            if (a <= .01f) {
+                it.remove();
+                continue;
+            }
+            add(overlay, l.drawn().geometry().gizmo(brush, lens.scale(-.004), 0, eye, l.drawn().size(), a));
+            double width = OutlineGeometry.beamWidth(settings.weight, l.drawn().size(), a);
+            for (var edge : l.drawn().geometry().edges()) hud.add(new ScreenOverlay.Segment(edge.start(), edge.end(), color, width));
+        }
+    }
+
+    private static void fadeOnly(FabricRenderState state, LevelExtractionContext context, FinderSettings settings) {
+        long now = System.nanoTime();
+        retire(java.util.Set.of(), now);
+        if (leaving.isEmpty()) return;
+        var camera = context.camera();
+        var overlay = new SimpleGizmoCollector();
+        var hud = new ArrayList<ScreenOverlay.Segment>();
+        drawLeaving(overlay, hud, brush(settings), new Vec3(camera.forwardVector()), camera.position(), settings, now);
+        state.setData(OVERLAY, new Overlay(overlay.getGizmos(), List.of()));
+        ScreenOverlay.frame = new ScreenOverlay.Frame(hud, List.of(), 0, List.of(), settings.weight);
     }
 
     private static void add(SimpleGizmoCollector collector, Gizmo gizmo) {
@@ -185,7 +252,7 @@ final class HighlightRenderer {
 
     static GizmoStyle brush(FinderSettings s) {
         int alpha = s.opacity * 255 / 100;
-        int stroke = s.treatment == FinderSettings.Treatment.FILL ? 0 : alpha << 24 | s.color;
+        int stroke = s.treatment == FinderSettings.Treatment.FILL ? 0 : 0xff000000 | s.color; // outline is always solid
         int fill = s.treatment == FinderSettings.Treatment.OUTLINE ? 0 : (alpha / 4) << 24 | s.color;
         return new GizmoStyle(stroke, s.weight, fill);
     }

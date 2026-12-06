@@ -11,6 +11,8 @@ final class Names {
     private Names() {}
 
     static String of(String key) {
+        if (CustomItems.is(key)) return CustomItems.name(key);
+        if (Groups.is(key)) return Groups.name(key);
         var enchantment = EnchantedBooks.enchantmentId(key);
         if (enchantment != null) {
             var mc = Minecraft.getInstance();
@@ -23,6 +25,14 @@ final class Names {
 
     static ItemStack icon(String key) {
         if (EnchantedBooks.enchantmentId(key) != null) return new ItemStack(Items.ENCHANTED_BOOK);
+        if (Groups.is(key)) {
+            var g = Groups.get(key);
+            return new ItemStack(g == null ? Items.CHEST : g.icon());
+        }
+        if (CustomItems.is(key)) {
+            var stack = CustomItems.stack(key);
+            return stack == null ? new ItemStack(Items.BARRIER) : stack;
+        }
         var id = Identifier.tryParse(key);
         if (id == null) return new ItemStack(Items.BARRIER);
         return BuiltInRegistries.ITEM.getOptional(id).map(ItemStack::new).orElseGet(() -> new ItemStack(Items.BARRIER));

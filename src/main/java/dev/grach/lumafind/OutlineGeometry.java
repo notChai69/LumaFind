@@ -82,7 +82,7 @@ record OutlineGeometry(Edge[] edges, Face[] faces) {
     }
 
     static double beamWidth(float weight, double modelSize, float appearance) {
-        return (.018 + .019 * weight) * modelSize * (.24 + .76 * appearance);
+        return (.018 + .019 * weight) * modelSize * appearance; // grows from nothing and shrinks back to nothing
     }
 
     static int beamColor(int argb, Direction face) {
@@ -110,7 +110,7 @@ record OutlineGeometry(Edge[] edges, Face[] faces) {
                 }
             }
             if (brush.hasStroke()) {
-                int color = brush.multipliedStroke(opacity);
+                int color = brush.multipliedStroke(alpha);
                 double width = beamWidth(brush.strokeWidth(), modelSize, appearance);
                 for (Edge edge : edges) {
                     edge.beam(width, face -> {

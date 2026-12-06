@@ -17,6 +17,8 @@ import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.MerchantMenu;
+import net.minecraft.world.entity.npc.villager.Villager;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -32,7 +34,10 @@ import java.util.Objects;
 final class InventoryIndex {
     private static final Gson GSON = new Gson();
     private static final int OPEN_WINDOW = 100; // ticks between the click and the menu (laggy servers)
-    private static final int VERIFY_RANGE = 24, VERIFY_DELAY = 60;
+    private static final int VERIFY_RANGE = 24, VERIFY_DELAY = 60, TRADER_GONE_DELAY = 20 * 60;
+    static final String TRADER = "villager";
+
+    static boolean trader(Chest chest) { return TRADER.equals(chest.block()); }
 
     record Address(String dimension, BlockPos position, String block, String entity) {
         String key() {
@@ -53,6 +58,7 @@ final class InventoryIndex {
     private final Map<ChunkAddress, Map<String, Chest>> blocksByChunk = new HashMap<>();
     private final Map<Path, String> unsaved = new HashMap<>();
     private final Map<String, Integer> totals = new HashMap<>();
+    private final Map<String, Integer> traderTotals = new HashMap<>();
     private final Map<String, Long> suspects = new HashMap<>();
     private String world;
     private Path file;
@@ -78,12 +84,41 @@ final class InventoryIndex {
         return result;
     }
 
-    int count(String item) { return totals.getOrDefault(item, 0); }
+    int count(String item) {
+        if (!Groups.is(item)) return totals.getOrDefault(item, 0);
+        int sum = 0;
+        for (var id : Groups.members(item)) sum += totals.getOrDefault(id, 0);
+        return sum;
+    }
+
+    /** Does the storage hold the item (or, for a category, anything in it)? */
+    static boolean has(Chest chest, String key) {
+        if (!Groups.is(key)) return chest.counts().containsKey(key);
+        var members = Groups.members(key);
+        for (var id : chest.counts().keySet()) if (members.contains(id)) return true;
+        return false;
+    }
+
+    static int amount(Chest chest, String key) {
+        if (!Groups.is(key)) return chest.counts().getOrDefault(key, 0);
+        var members = Groups.members(key);
+        int sum = 0;
+        for (var e : chest.counts().entrySet()) if (members.contains(e.getKey())) sum += e.getValue();
+        return sum;
+    }
 
     /** Number of known storages that hold the item. */
     int places(String item) {
         int n = 0;
-        for (var chest : chests.values()) if (chest.counts().containsKey(item)) n++;
+        for (var chest : chests.values()) if (!trader(chest) && has(chest, item)) n++;
+        return n;
+    }
+
+    /** Number of known villagers that sell the item. */
+    int traders(String item) {
+        if (!Groups.is(item)) return traderTotals.getOrDefault(item, 0);
+        int n = 0;
+        for (var chest : chests.values()) if (trader(chest) && has(chest, item)) n++;
         return n;
     }
 
@@ -91,7 +126,7 @@ final class InventoryIndex {
     List<Chest> holding(String dimension, String item) {
         var result = new ArrayList<Chest>();
         for (var chest : chests.values()) {
-            if (chest.dimension().equals(dimension) && chest.counts().containsKey(item)) result.add(chest);
+            if (chest.dimension().equals(dimension) && has(chest, item)) result.add(chest);
         }
         return result;
     }
@@ -104,6 +139,7 @@ final class InventoryIndex {
         chests.clear();
         blocksByChunk.clear();
         totals.clear();
+        traderTotals.clear();
         suspects.clear();
         dirty = true;
         revision++;
@@ -130,11 +166,14 @@ final class InventoryIndex {
     }
 
     void interact(Minecraft mc, Entity entity) {
-        if (mc.level == null || !(entity instanceof ContainerEntity || entity instanceof AbstractHorse)) {
+        if (mc.level == null || !(entity instanceof ContainerEntity || entity instanceof AbstractHorse || entity instanceof Villager)) {
             candidate = null;
             return;
         }
-        candidate = new Address(dimension(mc), null, null, entity.getStringUUID());
+        // Villagers (never wandering traders) remember where they were last seen, so they show up from afar too.
+        candidate = entity instanceof Villager
+                ? new Address(dimension(mc), entity.blockPosition().immutable(), TRADER, entity.getStringUUID())
+                : new Address(dimension(mc), null, null, entity.getStringUUID());
         lastClick = tick;
     }
 
@@ -172,11 +211,15 @@ final class InventoryIndex {
             chests.clear();
             blocksByChunk.clear();
             totals.clear();
+            traderTotals.clear();
             file = key == null ? null : LumaFind.DIR.resolve("storage").resolve(digest(key) + ".json");
             read();
         }
         if (screen != null && mc.gui.screen() == screen) snapshot(mc, false);
-        if (mc.level != null && mc.player != null && tick % 20 == 0) verify(mc);
+        if (mc.level != null && mc.player != null && tick % 20 == 0) {
+            verify(mc);
+            followVillagers(mc);
+        }
         if (tick % 40 == 0) flush();
     }
 
@@ -199,7 +242,50 @@ final class InventoryIndex {
                 replace(key, null);
             }
         }
-        suspects.keySet().retainAll(seen);
+        suspects.keySet().removeIf(key -> !key.startsWith("trader:") && !seen.contains(key));
+    }
+
+    /**
+     * Keep villagers' last known positions fresh. A villager is forgotten only when it is seen dying, or when its spot
+     * has been close, loaded and empty for a whole minute in a row (entities can arrive late or be hidden by the server).
+     */
+    private void followVillagers(Minecraft mc) {
+        String dim = dimension(mc);
+        var present = new java.util.HashSet<String>();
+        var gone = new java.util.ArrayList<String>();
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (!(entity instanceof Villager villager)) continue;
+            String key = dim + "|" + entity.getStringUUID();
+            Chest chest = chests.get(key);
+            if (chest == null) continue;
+            if (villager.isDeadOrDying()) {
+                gone.add(key);
+                continue;
+            }
+            present.add(key);
+            if (chest.position() == null) continue;
+            BlockPos now = entity.blockPosition();
+            if (BlockPos.of(chest.position()).distSqr(now) > 9) {
+                replace(key, new Chest(chest.dimension(), now.asLong(), chest.block(), chest.entity(), chest.counts(), chest.seen()));
+            }
+        }
+        var checked = new java.util.HashSet<String>();
+        for (var entry : chests.entrySet()) {
+            Chest chest = entry.getValue();
+            if (!trader(chest) || !chest.dimension().equals(dim) || present.contains(entry.getKey()) || chest.position() == null) continue;
+            BlockPos pos = BlockPos.of(chest.position());
+            if (pos.distToCenterSqr(mc.player.position()) > 12 * 12 || !mc.level.hasChunkAt(pos)) continue;
+            String key = "trader:" + entry.getKey();
+            checked.add(key);
+            long first = suspects.computeIfAbsent(key, k -> tick);
+            if (tick - first >= TRADER_GONE_DELAY) {
+                suspects.remove(key);
+                gone.add(entry.getKey());
+            }
+        }
+        for (var key : gone) replace(key, null);
+        // A suspicion only counts while it is being watched without a break; walking away resets it.
+        suspects.keySet().removeIf(key -> key.startsWith("trader:") && !checked.contains(key));
     }
 
     static boolean sameBlock(Minecraft mc, Chest chest, BlockPos pos) {
@@ -215,6 +301,10 @@ final class InventoryIndex {
         if (active == null || screen == null || mc.player == null || mc.level == null
                 || !active.dimension.equals(dimension(mc)) || file == null) return;
         AbstractContainerMenu menu = screen.getMenu();
+        if (menu instanceof MerchantMenu merchant) {
+            trades(merchant);
+            return;
+        }
         int state = menu.getStateId();
         if (!synchronizedContents && state == 0) return; // leave existing notes intact until the first server contents packet
         if (!closing && state == lastState) return;
@@ -236,10 +326,25 @@ final class InventoryIndex {
         replace(key, next);
     }
 
+    /** What a villager sells. Offers arrive a moment after the screen opens, so this runs every tick it is open. */
+    private void trades(MerchantMenu menu) {
+        if (!TRADER.equals(active.block)) return;
+        Map<String, Integer> counts = new HashMap<>();
+        for (var offer : menu.getOffers()) count(counts, offer.getResult(), 1, 0);
+        if (counts.isEmpty()) return;
+        String key = active.key();
+        Chest old = chests.get(key);
+        if (old != null && old.counts().equals(counts)) return;
+        long position = old != null && old.position() != null ? old.position() : active.position.asLong();
+        replace(key, new Chest(active.dimension, position, TRADER, active.entity, counts, System.currentTimeMillis()));
+    }
+
     private static void count(Map<String, Integer> counts, net.minecraft.world.item.ItemStack stack, int times, int depth) {
         if (stack.isEmpty()) return;
         int amount = stack.getCount() * times;
         counts.merge(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString(), amount, Integer::sum);
+        String custom = CustomItems.key(stack);
+        if (custom != null) counts.merge(custom, amount, Integer::sum);
         for (var enchantment : EnchantedBooks.stored(stack).keySet()) {
             enchantment.unwrapKey().ifPresent(key -> counts.merge(EnchantedBooks.key(key.identifier()), amount, Integer::sum));
         }
@@ -254,7 +359,7 @@ final class InventoryIndex {
         Chest old = chests.remove(key);
         if (old != null) {
             updateTotals(old, -1);
-            if (old.position() != null) {
+            if (old.position() != null && old.entity() == null) {
                 var chunk = ChunkAddress.of(old);
                 var bucket = blocksByChunk.get(chunk);
                 bucket.remove(key);
@@ -269,12 +374,19 @@ final class InventoryIndex {
     private void add(String key, Chest chest) {
         chests.put(key, chest);
         updateTotals(chest, 1);
-        if (chest.position() != null) {
+        if (chest.position() != null && chest.entity() == null) {
             blocksByChunk.computeIfAbsent(ChunkAddress.of(chest), ignored -> new HashMap<>()).put(key, chest);
         }
     }
 
     private void updateTotals(Chest row, int delta) {
+        if (trader(row)) {
+            row.counts.forEach((id, amount) -> traderTotals.compute(id, (key, old) -> {
+                int count = (old == null ? 0 : old) + delta;
+                return count <= 0 ? null : count;
+            }));
+            return;
+        }
         row.counts.forEach((id, amount) -> totals.compute(id, (key, old) -> {
             int count = (old == null ? 0 : old) + delta * amount;
             return count <= 0 ? null : count;
@@ -323,6 +435,7 @@ final class InventoryIndex {
     }
 
     void flush() {
+        CustomItems.flush();
         savePending();
         unsaved.entrySet().removeIf(entry -> LocalFiles.write(entry.getKey(), entry.getValue()));
     }

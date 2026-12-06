@@ -1,8 +1,17 @@
 package dev.grach.lumafind;
 
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import dev.grach.lumafind.mixin.GameRendererBob;
+import dev.grach.lumafind.mixin.GuiGraphicsState;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
+import net.minecraft.client.gui.render.TextureSetup;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3x2f;
 import org.joml.Matrix4f;
@@ -16,12 +25,14 @@ import java.util.List;
 
 /**
  * Shader packs (Iris) redraw the world through their own pipeline and wipe vanilla gizmos.
- * When a pack is active the highlights are projected to the screen and drawn as part of the HUD instead.
+ * When a pack is active the highlights are projected to the screen and drawn as part of the HUD instead:
+ * the same shaded beams as in the world, as exact screen quads, far faces first.
  */
 final class ScreenOverlay {
     record Segment(Vec3 a, Vec3 b, int color, double width) {}
     record Label(Vec3 at, String text, int color) {}
     record Frame(List<Segment> segments, List<Vec3> tracers, int tracerColor, List<Label> labels, float weight) {}
+    private record Quad(float[] xy, int color, float depth) {}
 
     static volatile Frame frame;
     private static Method irisInUse;
@@ -52,17 +63,27 @@ final class ScreenOverlay {
         Frame f = frame;
         var mc = Minecraft.getInstance();
         if (f == null || mc.level == null || !shaders()) return;
-        var camera = mc.gameRenderer.mainCamera();
-        if (!camera.isInitialized()) return;
-        Vec3 eye = camera.position();
-        Matrix4f view = camera.getViewRotationMatrix(new Matrix4f());
-        Matrix4f projection = new Matrix4f(((WorldProjection) mc.gameRenderer).lumafind$projection());
+        // The HUD is extracted before the world is drawn, so build this frame's matrices the same way renderLevel will,
+        // including hurt shake and view bobbing; otherwise boxes lag and sway while walking.
+        var camera = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState;
+        if (camera == null || !camera.initialized || camera.projectionMatrix == null || camera.viewRotationMatrix == null) return;
+        Matrix4f projection = new Matrix4f(camera.projectionMatrix);
+        var bob = new PoseStack();
+        var renderer = (GameRendererBob) mc.gameRenderer;
+        renderer.lumafind$bobHurt(camera, bob);
+        if (mc.options.bobView().get()) renderer.lumafind$bobView(camera, bob);
+        projection.mul(bob.last().pose());
+        Vec3 eye = camera.pos;
         int w = g.guiWidth(), h = g.guiHeight();
-        var p = new Projector(view, projection, eye, w, h);
-        // Same shaded 3D beams as the in-world outline (Create style), far ones painted first.
-        var beams = new ArrayList<>(f.segments());
-        beams.sort(Comparator.comparingDouble((Segment s) -> -s.a().add(s.b()).scale(.5).distanceToSqr(eye)));
-        for (var s : beams) p.beam(g, s);
+        var p = new Projector(new Matrix4f(camera.viewRotationMatrix), projection, eye, w, h);
+
+        var quads = new ArrayList<Quad>();
+        for (var s : f.segments()) p.beam(s, quads);
+        if (!quads.isEmpty()) {
+            quads.sort(Comparator.comparingDouble(Quad::depth)); // most negative view z = farthest, drawn first
+            ((GuiGraphicsState) g).lumafind$guiRenderState().addGuiElement(new Quads(quads, new ScreenRectangle(0, 0, w, h)));
+        }
+
         float cx = w / 2f, cy = h / 2f;
         for (var t : f.tracers()) {
             float[] end = p.point(t);
@@ -85,6 +106,23 @@ final class ScreenOverlay {
             g.fill(x - 2, y - 2, x + tw + 2, y + 9, 0x60000000);
             g.text(font, l.text(), x, y, l.color(), false);
         }
+    }
+
+    /** Arbitrary coloured screen quads in one GUI element. */
+    private record Quads(List<Quad> quads, ScreenRectangle bounds) implements GuiElementRenderState {
+        private static final Matrix3x2f IDENTITY = new Matrix3x2f();
+
+        @Override
+        public void buildVertices(VertexConsumer out) {
+            for (var q : quads) {
+                var xy = q.xy();
+                for (int i = 0; i < 4; i++) out.addVertexWith2DPose(IDENTITY, xy[i * 2], xy[i * 2 + 1]).setColor(q.color());
+            }
+        }
+
+        @Override public RenderPipeline pipeline() { return RenderPipelines.GUI; }
+        @Override public TextureSetup textureSetup() { return TextureSetup.noTexture(); }
+        @Override public ScreenRectangle scissorArea() { return null; }
     }
 
     private static final class Projector {
@@ -116,39 +154,37 @@ final class ScreenOverlay {
             return v.z > -NEAR ? null : screen(v);
         }
 
-        void beam(GuiGraphicsExtractor g, Segment s) {
-            new OutlineGeometry.Edge(s.a(), s.b()).beam(s.width(), face -> {
-                if (face.faces(eye)) quad(g, face.a(), face.b(), face.c(), face.d(), OutlineGeometry.beamColor(s.color(), face.side()));
+        void beam(Segment s, List<Quad> out) {
+            // Cut the edge where it passes behind the camera so the visible part still gets drawn.
+            Vec3 a = s.a(), b = s.b();
+            float limit = -(NEAR + (float) s.width() + .02f);
+            float za = toView(a).z, zb = toView(b).z;
+            if (za > limit && zb > limit) return;
+            if (za > limit) a = b.add(a.subtract(b).scale((limit - zb) / (za - zb)));
+            else if (zb > limit) b = a.add(b.subtract(a).scale((limit - za) / (zb - za)));
+            new OutlineGeometry.Edge(a, b).beam(s.width(), face -> {
+                if (!face.faces(eye)) return;
+                Vec3[] corners = {face.a(), face.b(), face.c(), face.d()};
+                float[] xy = new float[8];
+                float depth = 0;
+                for (int i = 0; i < 4; i++) {
+                    var v = toView(corners[i]);
+                    if (v.z > -NEAR) return;
+                    var sc = screen(v);
+                    if (sc == null || Math.abs(sc[0]) > 1e5 || Math.abs(sc[1]) > 1e5) return;
+                    xy[i * 2] = sc[0];
+                    xy[i * 2 + 1] = sc[1];
+                    depth += v.z;
+                }
+                // Same winding as vanilla rectangles (negative signed area with y down), in case the pipeline culls.
+                float area = 0;
+                for (int i = 0; i < 4; i++) {
+                    int j = (i + 1) % 4;
+                    area += xy[i * 2] * xy[j * 2 + 1] - xy[j * 2] * xy[i * 2 + 1];
+                }
+                if (area > 0) xy = new float[]{xy[6], xy[7], xy[4], xy[5], xy[2], xy[3], xy[0], xy[1]};
+                out.add(new Quad(xy, OutlineGeometry.beamColor(s.color(), face.side()), depth / 4));
             });
-        }
-
-        /** A projected beam face is close to a parallelogram: draw it as a unit square stretched by an affine pose. */
-        void quad(GuiGraphicsExtractor g, Vec3 a, Vec3 b, Vec3 c, Vec3 d, int color) {
-            float[] pa = point(a), pb = point(b), pc = point(c), pd = point(d);
-            if (pa == null || pb == null || pc == null || pd == null) return;
-            float ux = (pb[0] - pa[0] + pc[0] - pd[0]) * .5f, uy = (pb[1] - pa[1] + pc[1] - pd[1]) * .5f;
-            float vx = (pd[0] - pa[0] + pc[0] - pb[0]) * .5f, vy = (pd[1] - pa[1] + pc[1] - pb[1]) * .5f;
-            if (Math.abs(ux) + Math.abs(uy) + Math.abs(vx) + Math.abs(vy) > 40000) return;
-            if (ux * vy - uy * vx < 0) { float t = ux; ux = vx; vx = t; t = uy; uy = vy; vy = t; }
-            g.pose().pushMatrix();
-            g.pose().mul(new Matrix3x2f(ux, uy, vx, vy, pa[0], pa[1]));
-            g.fill(0, 0, 1, 1, color);
-            g.pose().popMatrix();
-        }
-
-        void line(GuiGraphicsExtractor g, Vec3 a, Vec3 b, int color, float thick) {
-            var va = toView(a);
-            var vb = toView(b);
-            boolean ina = va.z <= -NEAR, inb = vb.z <= -NEAR;
-            if (!ina && !inb) return;
-            if (!ina || !inb) {
-                float t = (-NEAR - va.z) / (vb.z - va.z);
-                var cut = new Vector3f(va).lerp(vb, t);
-                if (!ina) va = cut; else vb = cut;
-            }
-            float[] sa = screen(va), sb = screen(vb);
-            if (sa == null || sb == null) return;
-            ScreenOverlay.line(g, sa[0], sa[1], sb[0], sb[1], color, thick);
         }
     }
 

@@ -82,10 +82,12 @@ public final class LumaFind implements ClientModInitializer {
         if (key == null) {
             mc.player.sendOverlayMessage(Component.literal(text("Поиск сброшен", "Search cleared")));
         } else {
-            int places = STORAGE.places(key);
-            mc.player.sendOverlayMessage(Component.literal(Names.of(key) + " · " + (places == 0
-                    ? text("нет в сохранённых хранилищах", "not in known storage")
-                    : text("хранилищ: ", "storages: ") + places)));
+            int places = STORAGE.places(key), traders = STORAGE.traders(key);
+            String where = places == 0 && traders == 0 ? text("нет в сохранённых хранилищах", "not in known storage")
+                    : (places > 0 ? text("хранилищ: ", "storages: ") + places : "")
+                    + (places > 0 && traders > 0 ? " · " : "")
+                    + (traders > 0 ? text("жителей: ", "villagers: ") + traders : "");
+            mc.player.sendOverlayMessage(Component.literal(Names.of(key) + " · " + where));
         }
     }
 

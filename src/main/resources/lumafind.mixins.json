@@ -2,5 +2,5 @@
   "required": true,
   "package": "dev.grach.lumafind.mixin",
   "compatibilityLevel": "JAVA_25",
-  "client": ["GameRendererProjectionMixin", "VoxelShapeAccessor"]
+  "client": ["GameRendererProjectionMixin", "VoxelShapeAccessor", "GameRendererBob", "GuiGraphicsState"]
 }

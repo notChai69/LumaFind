@@ -29,11 +29,12 @@ final class SearchScreen extends Screen {
     private static final String RU = "ёйцукенгшщзхъфывапролджэячсмитьбю";
 
     private record Entry(String key, String name, String search, ItemStack icon) {}
-    private record Row(Entry entry, boolean clear, int total, int places) {}
+    private record Row(Entry entry, boolean clear, int total, int places, int traders) {}
 
     private static List<Entry> catalogue = List.of();
     private static String cachedLanguage;
     private static Object cachedEnchantments;
+    private static long cachedCustom = -1;
 
     private EditBox input;
     private List<Row> rows = List.of();
@@ -69,7 +70,8 @@ final class SearchScreen extends Screen {
         String language = minecraft.getLanguageManager().getSelected();
         Object enchantments = minecraft.level == null ? null
                 : minecraft.level.registryAccess().lookup(Registries.ENCHANTMENT).orElse(null);
-        if (language.equals(cachedLanguage) && cachedEnchantments == enchantments) return;
+        if (language.equals(cachedLanguage) && cachedEnchantments == enchantments && cachedCustom == CustomItems.revision) return;
+        cachedCustom = CustomItems.revision;
         cachedLanguage = language;
         cachedEnchantments = enchantments;
         var entries = new ArrayList<Entry>();
@@ -87,6 +89,18 @@ final class SearchScreen extends Screen {
                 entries.add(new Entry(key, name, (name + " " + id).toLowerCase(Locale.ROOT), new ItemStack(Items.ENCHANTED_BOOK)));
             }
         });
+        for (var g : Groups.ALL) {
+            String name = LumaFind.text(g.ru(), g.en());
+            entries.add(new Entry(g.key(), name, (name + " " + g.words() + " раздел category").toLowerCase(Locale.ROOT),
+                    new ItemStack(g.icon())));
+        }
+        for (String key : CustomItems.keys()) {
+            var stack = CustomItems.stack(key);
+            if (stack == null) continue;
+            String name = Names.of(key);
+            String base = new ItemStack(stack.getItem()).getHoverName().getString();
+            entries.add(new Entry(key, name, (name + " " + base + " " + BuiltInRegistries.ITEM.getKey(stack.getItem())).toLowerCase(Locale.ROOT), stack));
+        }
         catalogue = entries;
     }
 
@@ -97,7 +111,7 @@ final class SearchScreen extends Screen {
         var result = new ArrayList<Row>();
         String target = LumaFind.SETTINGS.target;
         if (query.isEmpty()) {
-            if (target != null) result.add(new Row(entry(target), true, store.count(target), 0));
+            if (target != null) result.add(new Row(entry(target), true, store.count(target), 0, 0));
             for (String key : LumaFind.SETTINGS.recent) {
                 if (!key.equals(target)) result.add(row(entry(key), places));
             }
@@ -112,7 +126,9 @@ final class SearchScreen extends Screen {
                 }
                 if (score == Integer.MAX_VALUE) continue;
                 var r = row(e, places);
+                if (Groups.is(e.key)) score -= 1; // a matching category sits above the single items it covers
                 if (r.total > 0) score -= 10; // what you actually own comes first
+                else if (r.traders > 0) score -= 5; // then what a known villager sells
                 scored.add(Map.entry(r, score));
             }
             scored.sort(Comparator.<Map.Entry<Row, Integer>>comparingInt(Map.Entry::getValue)
@@ -154,7 +170,7 @@ final class SearchScreen extends Screen {
     private Row row(Entry e, Map<String, Integer> cache) {
         int total = LumaFind.STORAGE.count(e.key);
         int where = total == 0 ? 0 : cache.computeIfAbsent(e.key, LumaFind.STORAGE::places);
-        return new Row(e, false, total, where);
+        return new Row(e, false, total, where, LumaFind.STORAGE.traders(e.key));
     }
 
     @Override public boolean isPauseScreen() { return false; }
@@ -221,13 +237,16 @@ final class SearchScreen extends Screen {
                 int dy = Math.round((1 - rk) * 5);
                 if (rk > .45f) g.item(row.entry.icon, barX + 6, y + 2 + dy);
                 if (rk < .1f) continue; // nearly transparent text would be drawn opaque
-                String name = row.clear ? t("Сбросить: ", "Clear: ") + row.entry.name : row.entry.name;
-                String info = row.clear ? "Backspace" : row.total == 0 ? t("нет", "none")
-                        : "×" + row.total + "  ·  " + row.places + " " + t("хран.", row.places == 1 ? "storage" : "storages");
+                String name = (row.clear ? t("Сбросить: ", "Clear: ") + row.entry.name : row.entry.name)
+                        + (Groups.is(row.entry.key) ? t(" · раздел", " · category") : "");
+                String info = row.clear ? "Backspace" : row.total == 0 ? (row.traders > 0
+                        ? t("житель", "villager") + (row.traders > 1 ? " ×" + row.traders : "") : t("нет", "none"))
+                        : "×" + row.total + "  ·  " + row.places + " " + t("хран.", row.places == 1 ? "storage" : "storages")
+                        + (row.traders > 0 ? "  ·  " + t("жит. ", "vil. ") + row.traders : "");
                 int infoW = font.width(info);
-                int nameColor = row.clear ? 0xffff9aa8 : row.total > 0 || index == selected ? INK : SOFT;
+                int nameColor = row.clear ? 0xffff9aa8 : row.total > 0 || row.traders > 0 || index == selected ? INK : SOFT;
                 g.text(font, trim(name, barW - 40 - infoW), barX + 28, y + 6 + dy, fade(nameColor, rk), false);
-                g.text(font, info, barX + barW - 8 - infoW, y + 6 + dy, fade(row.total > 0 ? ACCENT : MUTED, rk), false);
+                g.text(font, info, barX + barW - 8 - infoW, y + 6 + dy, fade(row.total > 0 || row.traders > 0 ? ACCENT : MUTED, rk), false);
             }
             if (rows.size() > VISIBLE) {
                 int track = shown * ROW;
